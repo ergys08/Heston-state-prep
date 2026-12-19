@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heston-stateprep"
+version = "0.1.0"
+description = "Automated quantum state preparation for Heston terminal distributions"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "pandas"]
+
+[project.optional-dependencies]
+train = ["torch"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["hsp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
