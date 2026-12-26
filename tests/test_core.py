@@ -5,7 +5,8 @@ import pytest
 
 from hsp import HestonParams, decide, prepare_state, discretize_pdf, Density
 from hsp import circuit as C
-from hsp.calibrate import calibrate_chain, estimate_from_index, heston_call, black_call, implied_vol
+from hsp.calibrate import (calibrate_chain, estimate_from_index, estimate_from_returns, heston_call,
+                           black_call, implied_vol)
 from hsp.dataset import build_training_sets, synthetic_calibrations, augment, fubini_study
 from hsp.heston import characteristic_function, moments
 from hsp.market import MarketDataNotConfigured, get_source, CsvFolderSource
@@ -201,9 +202,54 @@ def test_index_estimate_on_simulated_path():
     assert est["theta"].median() == pytest.approx(theta, rel=0.5) and est["v0"].iloc[-1] == pytest.approx(v[-1])
 
 
+def _heston_path(kappa, theta, xi, rho, n, seed, sub=4):
+    rng = np.random.default_rng(seed)
+    dt, v, x = 1 / 252 / sub, theta, 0.0
+    logs = np.zeros(n + 1)
+    for i in range(n):
+        for _ in range(sub):
+            z1, z2 = rng.normal(), rng.normal()
+            x += -0.5 * v * dt + np.sqrt(v * dt) * z1
+            v = max(v + kappa * (theta - v) * dt + xi * np.sqrt(v * dt) * (rho * z1 + np.sqrt(1 - rho ** 2) * z2), 1e-8)
+        logs[i + 1] = x
+    return logs
+
+
+def test_returns_estimate_on_simulated_paths():
+    """Rough by nature: medians over several simulated paths should land near the truth."""
+    kappa, theta, xi, rho = 4.0, 0.03, 0.6, -0.5
+    est = []
+    for seed in range(10):
+        logs = _heston_path(kappa, theta, xi, rho, 1008, seed)
+        closes = pd.DataFrame(dict(date=pd.bdate_range("2021-01-01", periods=1009).date, spx=100 * np.exp(logs)))
+        est.append(estimate_from_returns(closes, window=1008).iloc[-1])
+    est = pd.DataFrame(est)
+    assert est["theta"].median() == pytest.approx(theta, rel=0.35)
+    assert est["xi"].median() == pytest.approx(xi, rel=0.35)
+    assert est["rho"].median() == pytest.approx(rho, abs=0.2)
+    assert 0.4 * kappa < est["kappa"].median() < 2.0 * kappa
+    assert (est["status"] == "ok").all() and (est["rho"] >= -0.7141).all()
+
+
+def test_returns_estimate_needs_enough_history():
+    closes = pd.DataFrame(dict(date=pd.bdate_range("2026-01-01", periods=100).date, spx=np.linspace(100, 110, 100)))
+    with pytest.raises(ValueError):
+        estimate_from_returns(closes, window=504)
+
+
+def test_fred_style_files(tmp_path):
+    (tmp_path / "SP500.csv").write_text("observation_date,SP500\n2026-12-21,7349.16\n2026-12-22,7318.07\n"
+                                        "2026-12-23,7378.44\n2026-12-24,\n")
+    closes = CsvFolderSource(tmp_path).index_closes(pd.Timestamp("2026-12-01").date(), pd.Timestamp("2026-12-31").date())
+    assert list(closes["spx"]) == [7349.16, 7318.07, 7378.44] and closes["vix"].isna().all()
+    (tmp_path / "VIXCLS.csv").write_text("observation_date,VIXCLS\n2026-12-22,17.5\n")
+    closes = CsvFolderSource(tmp_path).index_closes(pd.Timestamp("2026-12-01").date(), pd.Timestamp("2026-12-31").date())
+    assert closes["vix"].notna().sum() == 1 and len(closes) == 3
+
+
 def test_market_placeholder_and_csv_source(tmp_path):
     with pytest.raises(MarketDataNotConfigured):
-        get_source().option_chain(pd.Timestamp("2026-12-18").date())
+        get_source("placeholder").option_chain(pd.Timestamp("2026-12-18").date())
     (tmp_path / "options").mkdir()
     _synthetic_chain(P).to_csv(tmp_path / "options" / "2026-12-18.csv", index=False)
     src = CsvFolderSource(tmp_path)

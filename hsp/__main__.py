@@ -57,10 +57,13 @@ def main(argv=None):
 
     q = sub.add_parser("calibrate", help="calibrate the last N trading days")
     q.add_argument("--end", default=date.today().isoformat())
-    q.add_argument("--days", type=int, default=150)
-    q.add_argument("--source", default=None, help="placeholder (default), csv or onetick")
-    q.add_argument("--market-dir", default=None)
-    q.add_argument("--from-index", action="store_true", help="estimate from S&P 500 and VIX closes instead of options")
+    q.add_argument("--days", type=int, default=0, help="keep only the last N calibrated days (default: all)")
+    q.add_argument("--source", default=None, help="csv (default) or onetick")
+    q.add_argument("--market-dir", default=None, help="folder for the csv source (default data/market)")
+    q.add_argument("--method", choices=("auto", "options", "index", "returns"), default="auto",
+                   help="options: fit option chains; index: S&P 500 and VIX closes; returns: S&P 500 closes only; "
+                        "auto: the best of these that the available data supports")
+    q.add_argument("--window", type=int, default=None, help="trailing window in trading days (index 252, returns 504)")
     q.add_argument("--out", default="data/calibrations/heston_calibrations.csv")
 
     q = sub.add_parser("build-data", help="training sets per register size")
@@ -108,19 +111,34 @@ def main(argv=None):
         return 0 if out.met_target else 1
 
     if a.cmd == "calibrate":
-        from datetime import timedelta
-        from .calibrate import calibrate_history, estimate_from_index
+        from .calibrate import calibrate_history, estimate_from_index, estimate_from_returns
         from .market import get_source
         src = get_source(a.source, a.market_dir)
         end = date.fromisoformat(a.end)
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        if a.from_index:
-            closes = src.index_closes(end - timedelta(days=int((a.days + 260) * 1.5)), end)
-            df = estimate_from_index(closes).tail(a.days)
-            df.to_csv(a.out, index=False)
+        method = a.method
+        if method == "auto":
+            try:
+                has_chains = bool(src.trading_days(end, 1)) and src.option_chain(src.trading_days(end, 1)[-1]) is not None
+            except Exception:
+                has_chains = False
+            if has_chains:
+                method = "options"
+            else:
+                method = "index" if src.index_closes(date.min, end)["vix"].notna().sum() > 300 else "returns"
+        print(f"calibration method: {method}")
+        if method == "options":
+            df = calibrate_history(src, end, a.days or 10 ** 6, a.out)
         else:
-            df = calibrate_history(src, end, a.days, a.out)
-        print(f"{int((df['status'] == 'ok').sum())} calibrations written to {a.out}")
+            closes = src.index_closes(date.min, end)
+            df = (estimate_from_index(closes.dropna(subset=["vix"]).reset_index(drop=True), a.window or 252)
+                  if method == "index" else estimate_from_returns(closes, a.window or 504))
+            if a.days:
+                df = df.tail(a.days)
+            df.to_csv(a.out, index=False)
+        ok = df[df["status"] == "ok"]
+        print(f"{len(ok)} calibrations written to {a.out}"
+              + (f" ({ok['date'].iloc[0]} to {ok['date'].iloc[-1]})" if len(ok) else ""))
         return 0
 
     if a.cmd == "build-data":

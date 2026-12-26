@@ -3,6 +3,7 @@
     calibrate_chain(chain)            fit the five parameters to one day's option chain
     calibrate_history(source, end)    the last n trading days, written as a table of calibrations
     estimate_from_index(closes)       rough alternative from S&P 500 and VIX closes only
+    estimate_from_returns(closes)     GARCH-based estimate from S&P 500 closes alone
 
 The market data itself comes from a `MarketDataSource` (see market.py), which is still a
 placeholder. The calibrator is tested on option prices generated from known parameters.
@@ -13,7 +14,8 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, minimize
+from scipy.signal import lfilter
 from scipy.stats import norm
 
 from .heston import HestonParams, characteristic_function, mean_integrated_variance
@@ -177,4 +179,75 @@ def estimate_from_index(closes: pd.DataFrame, window: int = 252) -> pd.DataFrame
         rho = float(np.clip(np.corrcoef(ret / np.sqrt(v0 * dt), shock)[0, 1], LOWER[4], UPPER[4]))
         rows.append(dict(date=closes["date"].iloc[t], v0=float(np.clip(v[t], LOWER[0], UPPER[0])), kappa=kappa,
                          theta=theta, xi=xi, rho=rho, status="ok", source="index"))
+    return pd.DataFrame(rows)
+
+
+def _gjr_variance(x2, neg, s2, alpha, gamma, beta):
+    """Conditional variances h_0..h_T of a GJR-GARCH(1,1) with variance targeting:
+    h_{t+1} = omega + (alpha + gamma [r_t < 0]) r_t^2 + beta h_t,  h_0 = s2,
+    omega = s2 (1 - alpha - gamma/2 - beta). h_T is the forecast for the day after the sample."""
+    u = s2 * (1 - alpha - 0.5 * gamma - beta) + (alpha + gamma * neg) * x2
+    return np.concatenate([[s2], lfilter([1.0], [1.0, -beta], u, zi=[beta * s2])[0]])
+
+
+def _gjr_fit(x, start=None):
+    """Quasi-maximum-likelihood GJR-GARCH(1,1) on demeaned returns x. Returns (alpha, gamma, beta, h_T)."""
+    x2, neg, s2 = x * x, (x < 0).astype(float), float(np.mean(x * x))
+
+    def nll(p):
+        a, g, b = p
+        if a < 0 or g < 0 or b <= 0 or a + g <= 1e-4 or a + 0.5 * g + b >= 0.9995:
+            return 1e10
+        h = _gjr_variance(x2, neg, s2, a, g, b)[:-1]
+        return 0.5 * float(np.sum(np.log(h) + x2 / h))
+
+    starts = [(0.03, 0.10, 0.88), (0.01, 0.20, 0.80), (0.05, 0.05, 0.90)]
+    if start is not None:
+        starts.insert(0, tuple(start))
+    best = None
+    for x0 in starts:
+        r = minimize(nll, x0, method="Nelder-Mead", options=dict(xatol=1e-5, fatol=1e-7, maxiter=800))
+        if best is None or r.fun < best.fun:
+            best = r
+    a, g, b = (float(max(v, 0.0)) for v in best.x)
+    return a, g, b, float(_gjr_variance(x2, neg, s2, a, g, b)[-1])
+
+
+def estimate_from_returns(closes: pd.DataFrame, window: int = 504) -> pd.DataFrame:
+    """Parameters from index closes alone (columns date, spx); one row per date once `window`
+    daily returns are available.
+
+    For each date a GJR-GARCH(1,1) model is fitted by quasi-maximum likelihood to the trailing
+    window of demeaned daily log returns,
+
+        h_{t+1} = omega + (alpha + gamma [r_t < 0]) r_t^2 + beta h_t,
+
+    and mapped to Heston by matching, at the long-run variance level and with dt = 1/252, the
+    drift, the variance and the return correlation of the one-day change in variance:
+
+        theta = mean(r^2) / dt
+        kappa = (1 - alpha - gamma/2 - beta) / dt
+        xi    = sqrt(c theta / dt),   c = 3 (alpha^2 + alpha gamma + gamma^2/2) - (alpha + gamma/2)^2
+        rho   = -0.798 gamma / sqrt(c)          (0.798 = E|z|^3 / 2 for a standard normal z)
+        v0    = h_T / dt, the model's variance forecast for the next day
+
+    These are real-world-measure estimates from returns only, not a fit to option prices. The
+    mapping cannot produce rho below -0.714, which it reaches when alpha = 0.
+    """
+    dt = 1 / 252
+    c_ = closes.dropna(subset=["spx"]).reset_index(drop=True)
+    r = np.diff(np.log(c_["spx"].to_numpy(dtype=float)))
+    if len(r) < window:
+        raise ValueError(f"{len(r)} daily returns available; the window needs {window}")
+    rows, start = [], None
+    for t in range(window, len(r) + 1):
+        x = r[t - window:t] - r[t - window:t].mean()
+        a, g, b, h_next = _gjr_fit(x, start)
+        start = (a, g, b)
+        cc = 3 * (a * a + a * g + 0.5 * g * g) - (a + 0.5 * g) ** 2
+        theta = float(np.mean(x * x)) / dt
+        rows.append(dict(date=c_["date"].iloc[t], v0=h_next / dt, kappa=(1 - a - 0.5 * g - b) / dt, theta=theta,
+                         xi=float(np.sqrt(cc * theta / dt)), rho=float(-0.7979 * g / np.sqrt(cc)), status="ok",
+                         source="returns", alpha=a, gamma=g, beta=b,
+                         at_bound=bool(a + 0.5 * g + b >= 0.999)))
     return pd.DataFrame(rows)

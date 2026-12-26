@@ -107,27 +107,27 @@ def build_training_sets(calibrations, out_dir, *, qubits=AVAILABLE_QUBITS, targe
         summary.append(dict(date=row.date, status="ok", rule_qubits=first.rule_qubits, left=first.left,
                             right=first.right, fisher_over_sigma=first.fisher_width / first.sigma,
                             **{f"encoding_n{n}": d.register.encoding for n, d in decisions.items()}))
-        for n, d in decisions.items():
-            per_n[n].append(d)
+        for n, d in decisions.items():          # keep numbers only: a Decision holds the whole density
+            r = d.register
+            per_n[n].append(dict(amplitudes=d.amplitudes, left=d.left, right=d.right, truncation=r.truncation,
+                                 resolution=r.resolution, encoding=r.encoding, rule_qubits=d.rule_qubits))
     source = str(cal["source"].iloc[0]) if "source" in cal.columns else "unknown"
-    for n, decs in per_n.items():
-        amps = np.array([d.amplitudes for d in decs])
+    for n, recs in per_n.items():
+        amps = np.array([r["amplitudes"] for r in recs])
         historical = np.ones(len(amps), dtype=bool)
         if n_augment:
             extra = augment(amps, n_augment, seed + n)
             amps = np.concatenate([amps, extra]); historical = np.concatenate([historical, np.zeros(len(extra), bool)])
+        column = lambda key: np.array([r[key] for r in recs])
         np.savez_compressed(
             out_dir / f"train_n{n}.npz", amplitudes=amps, historical=historical, n_qubits=n, target=target,
             maturity=maturity, source=source,
             dates=np.array([str(r.date) for r in kept]),
             params=np.array([[getattr(r, c) for c in PARAM_COLUMNS] for r in kept], dtype=float),
-            left=np.array([d.left for d in decs]), right=np.array([d.right for d in decs]),
-            truncation=np.array([d.register.truncation for d in decs]),
-            resolution=np.array([d.register.resolution for d in decs]),
-            encoding=np.array([d.register.encoding for d in decs]),
-            rule_qubits=np.array([d.rule_qubits for d in decs]))
+            left=column("left"), right=column("right"), truncation=column("truncation"),
+            resolution=column("resolution"), encoding=column("encoding"), rule_qubits=column("rule_qubits"))
         if verbose:
-            print(f"n = {n:2d}: {len(decs)} calibrated + {int((~historical).sum())} augmented states "
+            print(f"n = {n:2d}: {len(recs)} calibrated + {int((~historical).sum())} augmented states "
                   f"-> {out_dir / f'train_n{n}.npz'}", flush=True)
     table = pd.DataFrame(summary)
     table.to_csv(out_dir / "summary.csv", index=False)

@@ -1,11 +1,13 @@
 """Market data access.
 
->>> THIS IS THE PLACEHOLDER. No market data provider is wired in yet. <<<
+Everything downstream (calibrate.py, dataset.py) talks to a `MarketDataSource`.
 
-Everything downstream (calibrate.py, dataset.py) talks to a `MarketDataSource`. To connect a
-provider, subclass it and implement the methods below, then register it in `get_source`.
-Until then the default source raises `MarketDataNotConfigured` with these instructions, and
-`CsvFolderSource` lets you work from files you downloaded yourself.
+    CsvFolderSource     the working source: files in a folder (default data/market)
+    OneTickSource       NOT IMPLEMENTED: an empty stub for a provider API
+    PlaceholderSource   raises `MarketDataNotConfigured`; base of the stub
+
+To connect a provider, subclass `MarketDataSource`, implement the three methods and register
+the class in `get_source`.
 
 Option chain format (one row per contract, one DataFrame per quote date):
 
@@ -19,7 +21,8 @@ Option chain format (one row per contract, one DataFrame per quote date):
 
 If `forward` and `discount` are absent they are inferred from put-call parity.
 
-Index closes format: columns date, spx, vix (VIX in index points, e.g. 17.3).
+Index closes: either `index.csv` with columns date, spx, vix (VIX in index points, e.g. 17.3),
+or the single-series files FRED provides: `SP500.csv` and optionally `VIXCLS.csv`.
 """
 from __future__ import annotations
 
@@ -117,14 +120,36 @@ class CsvFolderSource(MarketDataSource):
         return df
 
     def index_closes(self, start, end):
-        df = pd.read_csv(self.folder / "index.csv")
-        df["date"] = pd.to_datetime(df["date"]).dt.date
+        """`index.csv` (date, spx[, vix]) if present; otherwise assembled from single-series
+        files as downloaded from FRED: `SP500.csv` and, optionally, `VIXCLS.csv`. Days without
+        an S&P 500 close (holidays) are dropped; `vix` is NaN where it is not available."""
+        if (self.folder / "index.csv").exists():
+            df = pd.read_csv(self.folder / "index.csv")
+            df["date"] = pd.to_datetime(df["date"]).dt.date
+        else:
+            if not (self.folder / "SP500.csv").exists():
+                raise FileNotFoundError(f"no index.csv or SP500.csv in {self.folder}")
+            df = read_series(self.folder / "SP500.csv", "spx")
+            if (self.folder / "VIXCLS.csv").exists():
+                df = df.merge(read_series(self.folder / "VIXCLS.csv", "vix"), on="date", how="left")
+        if "vix" not in df.columns:
+            df["vix"] = float("nan")
+        df = df.dropna(subset=["spx"])
         return df[(df["date"] >= start) & (df["date"] <= end)].sort_values("date").reset_index(drop=True)
 
 
+def read_series(path, name: str) -> pd.DataFrame:
+    """A two-column CSV of dates and values (the layout FRED downloads use) as columns date, `name`.
+    Blank or non-numeric values become NaN."""
+    raw = pd.read_csv(path)
+    out = pd.DataFrame({"date": pd.to_datetime(raw.iloc[:, 0]).dt.date,
+                        name: pd.to_numeric(raw.iloc[:, 1], errors="coerce")})
+    return out
+
+
 def get_source(name: str | None = None, folder=None) -> MarketDataSource:
-    """Source by name, or from HSP_MARKET_SOURCE (default: the placeholder)."""
-    name = (name or os.environ.get("HSP_MARKET_SOURCE", "placeholder")).lower()
+    """Source by name, or from HSP_MARKET_SOURCE (default: csv, reading data/market)."""
+    name = (name or os.environ.get("HSP_MARKET_SOURCE", "csv")).lower()
     if name == "csv":
         return CsvFolderSource(folder or os.environ.get("HSP_MARKET_DIR", "data/market"))
     if name == "onetick":
